@@ -7,14 +7,6 @@ from app.handlers import _parse_check_target, check_user, inspect_user
 from app.lols import LolsClient, LolsUnavailable
 
 
-class FakeLocalDB:
-    def __init__(self, flagged_ids=None):
-        self.flagged_ids = set(flagged_ids or [])
-
-    def contains(self, user_id: int) -> bool:
-        return user_id in self.flagged_ids
-
-
 class FakeLolsClient:
     def __init__(self, result=False, error=None):
         self.result = result
@@ -74,8 +66,10 @@ class FakeSession:
         self.response = response
         self.urls = []
 
-    def get(self, url, timeout=None):
+    def get(self, url, timeout=None, params=None, headers=None):
         self.urls.append(url)
+        self.params = params
+        self.headers = headers
         return self.response
 
 
@@ -107,26 +101,12 @@ class CheckUserTests(unittest.IsolatedAsyncioTestCase):
         if os.path.exists(self.db_path):
             os.remove(self.db_path)
 
-    async def test_export_blacklist_short_circuits_api_checks(self):
-        local_db = FakeLocalDB({42})
-        lols = FakeLolsClient(result=False)
-        cas = FakeCasClient(result=False)
-
-        flagged, reason, source = await check_user(100, 42, local_db, lols, cas, self.db, 3600, 600)
-
-        self.assertTrue(flagged)
-        self.assertEqual(reason, "CAS export blacklist")
-        self.assertEqual(source, "export")
-        self.assertEqual(lols.calls, [])
-        self.assertEqual(cas.calls, [])
-
     async def test_lols_cache_is_shared_across_chats(self):
         await self.db.set_lols_cache(77, True)
-        local_db = FakeLocalDB()
         lols = FakeLolsClient(result=False)
         cas = FakeCasClient(result=False)
 
-        flagged, reason, source = await check_user(100, 77, local_db, lols, cas, self.db, 3600, 600)
+        flagged, reason, source = await check_user(100, 77, lols, cas, self.db, 3600, 600)
 
         self.assertTrue(flagged)
         self.assertEqual(reason, "lols.bot API (record found)")
@@ -135,11 +115,10 @@ class CheckUserTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cas.calls, [])
 
     async def test_cas_is_used_when_lols_fails(self):
-        local_db = FakeLocalDB()
         lols = FakeLolsClient(error=RuntimeError("boom"))
         cas = FakeCasClient(result=True)
 
-        flagged, reason, source = await check_user(100, 99, local_db, lols, cas, self.db, 3600, 600)
+        flagged, reason, source = await check_user(100, 99, lols, cas, self.db, 3600, 600)
 
         self.assertTrue(flagged)
         self.assertEqual(reason, "CAS API (record found)")
@@ -149,25 +128,22 @@ class CheckUserTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_inspect_user_reports_all_sources(self):
         await self.db.set_lols_cache(501, True)
-        local_db = FakeLocalDB({501})
         lols = FakeLolsClient(result=False)
         cas = FakeCasClient(result=False)
 
-        result = await inspect_user(100, 501, local_db, lols, cas, self.db, 3600, 600)
+        result = await inspect_user(100, 501, lols, cas, self.db, 3600, 600)
 
-        self.assertTrue(result["export_hit"])
         self.assertEqual(result["lols"]["state"], "banned")
         self.assertTrue(result["lols"]["cached"])
         self.assertEqual(result["cas"]["state"], "clear")
-        self.assertEqual(result["final_source"], "export")
+        self.assertEqual(result["final_source"], "lols")
         self.assertEqual(result["would_act"], True)
 
     async def test_inspect_user_marks_unavailable_sources(self):
-        local_db = FakeLocalDB()
         lols = FakeLolsClient(error=RuntimeError("lols down"))
         cas = FakeCasClient(error=RuntimeError("cas down"))
 
-        result = await inspect_user(100, 777, local_db, lols, cas, self.db, 3600, 600)
+        result = await inspect_user(100, 777, lols, cas, self.db, 3600, 600)
 
         self.assertFalse(result["flagged"])
         self.assertTrue(result["inconclusive"])

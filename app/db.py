@@ -5,6 +5,8 @@ from typing import Optional
 MODE_NOTIFY = "notify"
 MODE_QUICKBAN = "quickban"
 GLOBAL_LOLS_CACHE_CHAT_ID = 0
+# CAS verdict does not depend on the chat, so it is cached once per user
+GLOBAL_CAS_CACHE_CHAT_ID = 0
 
 SCHEMA = """
 PRAGMA journal_mode=WAL;
@@ -17,7 +19,8 @@ CREATE TABLE IF NOT EXISTS chat_settings (
   recheck_interval_sec INTEGER,
   recheck_window_hours INTEGER,
   recheck_max_users INTEGER,
-  recheck_last_run_ts INTEGER NOT NULL DEFAULT 0
+  recheck_last_run_ts INTEGER NOT NULL DEFAULT 0,
+  block_channels INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS whitelist (
@@ -95,6 +98,17 @@ CREATE TABLE IF NOT EXISTS error_log (
   ts INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS source_health (
+  name TEXT PRIMARY KEY,
+  status TEXT NOT NULL,
+  last_ok_ts INTEGER NOT NULL DEFAULT 0,
+  last_attempt_ts INTEGER NOT NULL DEFAULT 0,
+  last_error TEXT NOT NULL DEFAULT '',
+  last_error_ts INTEGER NOT NULL DEFAULT 0,
+  down_since INTEGER NOT NULL DEFAULT 0,
+  alerted INTEGER NOT NULL DEFAULT 0
+);
+
 CREATE INDEX IF NOT EXISTS idx_msg_cache_chat_user_ts
 ON msg_cache(chat_id, user_id, ts);
 
@@ -142,6 +156,7 @@ class DB:
         await self._ensure_column("chat_settings", "recheck_window_hours", "INTEGER")
         await self._ensure_column("chat_settings", "recheck_max_users", "INTEGER")
         await self._ensure_column("chat_settings", "recheck_last_run_ts", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("chat_settings", "block_channels", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
 
     async def _ensure_column(self, table: str, column: str, ddl: str):
@@ -185,6 +200,21 @@ class DB:
             "INSERT INTO chat_settings(chat_id, mode, silent) VALUES(?, ?, ?) "
             "ON CONFLICT(chat_id) DO UPDATE SET silent=excluded.silent",
             (chat_id, MODE_QUICKBAN, int(bool(silent))),
+        )
+        await self.conn.commit()
+
+    async def get_block_channels(self, chat_id: int) -> bool:
+        assert self.conn
+        cur = await self.conn.execute("SELECT block_channels FROM chat_settings WHERE chat_id=?", (chat_id,))
+        row = await cur.fetchone()
+        return bool(row[0]) if row else False
+
+    async def set_block_channels(self, chat_id: int, enabled: bool):
+        assert self.conn
+        await self._ensure_chat_settings_row(chat_id)
+        await self.conn.execute(
+            "UPDATE chat_settings SET block_channels=? WHERE chat_id=?",
+            (int(bool(enabled)), chat_id),
         )
         await self.conn.commit()
 
@@ -337,6 +367,18 @@ class DB:
         await self.conn.execute("DELETE FROM acted_users WHERE action_ts < ?", (min_ts,))
         await self.conn.execute("DELETE FROM cas_cache WHERE last_check_ts < ?", (min_ts,))
         await self.conn.execute("DELETE FROM lols_cache WHERE last_check_ts < ?", (min_ts,))
+        await self.conn.execute("DELETE FROM msg_cache WHERE ts < ?", (min_ts,))
+        await self.conn.commit()
+
+    async def prune_logs(self, error_min_ts: int, action_min_ts: int | None):
+        """
+        error_log grows on every remote failure; action_log feeds stats.
+        action_min_ts=None keeps action history forever.
+        """
+        assert self.conn
+        await self.conn.execute("DELETE FROM error_log WHERE ts < ?", (error_min_ts,))
+        if action_min_ts is not None:
+            await self.conn.execute("DELETE FROM action_log WHERE ts < ?", (action_min_ts,))
         await self.conn.commit()
 
     async def add_message_id(self, chat_id: int, user_id: int, message_id: int, limit: int):
@@ -390,6 +432,12 @@ class DB:
             "INSERT OR IGNORE INTO acted_users(chat_id, user_id, action_ts) VALUES(?, ?, ?)",
             (chat_id, user_id, now),
         )
+        await self.conn.commit()
+
+    async def unmark_actioned(self, chat_id: int, user_id: int):
+        """Undo try_mark_actioned when the action itself failed, so it can be retried."""
+        assert self.conn
+        await self.conn.execute("DELETE FROM acted_users WHERE chat_id=? AND user_id=?", (chat_id, user_id))
         await self.conn.commit()
 
     async def try_mark_actioned(self, chat_id: int, user_id: int) -> bool:
@@ -473,7 +521,7 @@ class DB:
         assert self.conn
         cur = await self.conn.execute(
             "SELECT last_check_ts, is_banned FROM cas_cache WHERE chat_id=? AND user_id=?",
-            (chat_id, user_id),
+            (GLOBAL_CAS_CACHE_CHAT_ID, user_id),
         )
         row = await cur.fetchone()
         if not row:
@@ -486,7 +534,7 @@ class DB:
         await self.conn.execute(
             "INSERT INTO cas_cache(chat_id, user_id, last_check_ts, is_banned) VALUES(?, ?, ?, ?) "
             "ON CONFLICT(chat_id, user_id) DO UPDATE SET last_check_ts=excluded.last_check_ts, is_banned=excluded.is_banned",
-            (chat_id, user_id, now, int(is_banned)),
+            (GLOBAL_CAS_CACHE_CHAT_ID, user_id, now, int(is_banned)),
         )
         await self.conn.commit()
 
@@ -508,5 +556,47 @@ class DB:
             "INSERT INTO lols_cache(chat_id, user_id, last_check_ts, is_banned) VALUES(?, ?, ?, ?) "
             "ON CONFLICT(chat_id, user_id) DO UPDATE SET last_check_ts=excluded.last_check_ts, is_banned=excluded.is_banned",
             (GLOBAL_LOLS_CACHE_CHAT_ID, user_id, now, int(is_banned)),
+        )
+        await self.conn.commit()
+
+    async def get_source_health(self) -> list[dict]:
+        assert self.conn
+        cur = await self.conn.execute(
+            "SELECT name, status, last_ok_ts, last_attempt_ts, last_error, last_error_ts, down_since, alerted "
+            "FROM source_health"
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "name": r[0],
+                "status": r[1],
+                "last_ok_ts": int(r[2] or 0),
+                "last_attempt_ts": int(r[3] or 0),
+                "last_error": r[4] or "",
+                "last_error_ts": int(r[5] or 0),
+                "down_since": int(r[6] or 0),
+                "alerted": bool(r[7]),
+            }
+            for r in rows
+        ]
+
+    async def upsert_source_health(self, st: dict):
+        assert self.conn
+        await self.conn.execute(
+            "INSERT INTO source_health(name, status, last_ok_ts, last_attempt_ts, last_error, last_error_ts, down_since, alerted) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(name) DO UPDATE SET status=excluded.status, last_ok_ts=excluded.last_ok_ts, "
+            "last_attempt_ts=excluded.last_attempt_ts, last_error=excluded.last_error, "
+            "last_error_ts=excluded.last_error_ts, down_since=excluded.down_since, alerted=excluded.alerted",
+            (
+                st["name"],
+                st["status"],
+                int(st["last_ok_ts"]),
+                int(st["last_attempt_ts"]),
+                st["last_error"],
+                int(st["last_error_ts"]),
+                int(st["down_since"]),
+                int(bool(st["alerted"])),
+            ),
         )
         await self.conn.commit()

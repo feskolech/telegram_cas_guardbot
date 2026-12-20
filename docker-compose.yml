@@ -16,5 +16,10 @@ services:
     ports:
       - "127.0.0.1:9005:9005"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,os; urllib.request.urlopen('http://127.0.0.1:%s/healthz' % os.getenv('ADMIN_PORT','9005'), timeout=4)"]
+      interval: 60s
+      timeout: 5s
+      retries: 3
     profiles:
       - admin
