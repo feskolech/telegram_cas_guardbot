@@ -10,6 +10,7 @@ from .db import DB, MODE_NOTIFY, MODE_QUICKBAN
 from .texts import msg_notify, msg_banned, msg_mode_set, msg_unban_ok, msg_not_admin
 from .cas import CASClient, CASCircuitOpen
 from .lols import LolsClient, LolsCircuitOpen
+from .recheck import resolve_recheck_policy
 from .sources import LocalScamDB
 
 router = Router()
@@ -48,6 +49,10 @@ def _format_check_source(label: str, result: dict) -> str:
         return f"{label}: <b>clear</b> ({suffix})"
     detail = html.escape(result.get("detail") or "unavailable")
     return f"{label}: <b>unavailable</b> ({detail})"
+
+
+def _is_moderated_chat(chat) -> bool:
+    return getattr(chat, "type", None) in {"group", "supergroup"}
 
 def append_audit_line(log_path: str, chat_id: int, user_id: int, full_name: str, mode: str, reason: str, action: str):
     """
@@ -404,6 +409,8 @@ async def cmd_status(
     local_db: LocalScamDB,
     lols: LolsClient,
     recheck_interval_sec: int,
+    recheck_window_hours: int,
+    recheck_max_users: int,
     update_export_interval_sec: int,
     seen_ttl_days: int,
     lols_cache_ttl_sec: int,
@@ -414,12 +421,21 @@ async def cmd_status(
     chat_id = message.chat.id
     mode = await db.get_mode(chat_id)
     silent = await db.get_silent(chat_id)
+    recheck_policy = resolve_recheck_policy(
+        await db.get_chat_recheck_settings(chat_id),
+        default_interval_sec=recheck_interval_sec,
+        default_window_hours=recheck_window_hours,
+        default_max_users=recheck_max_users,
+    )
     text = (
         "🟢 Bot status: online\n"
         f"Mode: <b>{mode}</b>\n"
         f"Silent: <b>{'on' if silent else 'off'}</b>\n"
         f"CAS export size: <b>{local_db.size()}</b>\n"
-        f"Recheck interval: <b>{format_duration(recheck_interval_sec)}</b>\n"
+        f"Recheck enabled: <b>{'yes' if recheck_policy['enabled'] else 'no'}</b>\n"
+        f"Recheck interval: <b>{format_duration(recheck_policy['interval_sec'])}</b>\n"
+        f"Recheck watch window: <b>{recheck_policy['window_hours']}h</b>\n"
+        f"Recheck max users/run: <b>{recheck_policy['max_users'] if recheck_policy['max_users'] > 0 else 'all'}</b>\n"
         f"CAS export update: <b>{format_duration(update_export_interval_sec)}</b>\n"
         f"LOLS cache TTL: <b>{format_duration(lols_cache_ttl_sec)}</b>\n"
         f"CAS cache TTL: <b>{format_duration(cas_cache_ttl_sec)}</b>\n"
@@ -462,6 +478,9 @@ async def on_chat_member_update(
     lols_cache_ttl_sec: int,
     cas_cache_ttl_sec: int,
 ):
+    if not _is_moderated_chat(event.chat):
+        return
+
     # user joined becomes member/restricted
     new_status = event.new_chat_member.status
     if new_status not in ("member", "restricted"):
@@ -521,6 +540,9 @@ async def on_any_message(
     lols_cache_ttl_sec: int,
     cas_cache_ttl_sec: int,
 ):
+    if not _is_moderated_chat(message.chat):
+        return
+
     chat_id = message.chat.id
     if message.chat.title:
         await db.upsert_chat_info(chat_id, message.chat.title)

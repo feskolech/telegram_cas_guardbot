@@ -12,7 +12,12 @@ PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS chat_settings (
   chat_id INTEGER PRIMARY KEY,
   mode TEXT NOT NULL,
-  silent INTEGER NOT NULL DEFAULT 0
+  silent INTEGER NOT NULL DEFAULT 0,
+  recheck_enabled INTEGER NOT NULL DEFAULT 1,
+  recheck_interval_sec INTEGER,
+  recheck_window_hours INTEGER,
+  recheck_max_users INTEGER,
+  recheck_last_run_ts INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS whitelist (
@@ -104,6 +109,9 @@ ON lols_cache(last_check_ts);
 
 CREATE INDEX IF NOT EXISTS idx_error_log_ts
 ON error_log(ts);
+
+CREATE INDEX IF NOT EXISTS idx_seen_users_recheck
+ON seen_users(chat_id, first_seen_ts, last_seen_ts DESC);
 """
 
 class DB:
@@ -129,6 +137,11 @@ class DB:
         )
         await self._ensure_column("action_log", "source", "TEXT NOT NULL DEFAULT 'unknown'")
         await self._ensure_column("chat_settings", "silent", "INTEGER NOT NULL DEFAULT 0")
+        await self._ensure_column("chat_settings", "recheck_enabled", "INTEGER NOT NULL DEFAULT 1")
+        await self._ensure_column("chat_settings", "recheck_interval_sec", "INTEGER")
+        await self._ensure_column("chat_settings", "recheck_window_hours", "INTEGER")
+        await self._ensure_column("chat_settings", "recheck_max_users", "INTEGER")
+        await self._ensure_column("chat_settings", "recheck_last_run_ts", "INTEGER NOT NULL DEFAULT 0")
         await self.conn.commit()
 
     async def _ensure_column(self, table: str, column: str, ddl: str):
@@ -143,6 +156,13 @@ class DB:
         cur = await self.conn.execute("SELECT mode FROM chat_settings WHERE chat_id=?", (chat_id,))
         row = await cur.fetchone()
         return row[0] if row else MODE_QUICKBAN
+
+    async def _ensure_chat_settings_row(self, chat_id: int):
+        assert self.conn
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO chat_settings(chat_id, mode, silent) VALUES(?, ?, ?)",
+            (chat_id, MODE_QUICKBAN, 0),
+        )
 
     async def set_mode(self, chat_id: int, mode: str):
         assert self.conn
@@ -167,6 +187,91 @@ class DB:
             (chat_id, MODE_QUICKBAN, int(bool(silent))),
         )
         await self.conn.commit()
+
+    async def get_chat_recheck_settings(self, chat_id: int) -> dict:
+        assert self.conn
+        cur = await self.conn.execute(
+            "SELECT recheck_enabled, recheck_interval_sec, recheck_window_hours, recheck_max_users, recheck_last_run_ts "
+            "FROM chat_settings WHERE chat_id=?",
+            (chat_id,),
+        )
+        row = await cur.fetchone()
+        if not row:
+            return {
+                "enabled": True,
+                "interval_sec": None,
+                "window_hours": None,
+                "max_users": None,
+                "last_run_ts": 0,
+            }
+        return {
+            "enabled": bool(row[0]),
+            "interval_sec": int(row[1]) if row[1] is not None else None,
+            "window_hours": int(row[2]) if row[2] is not None else None,
+            "max_users": int(row[3]) if row[3] is not None else None,
+            "last_run_ts": int(row[4] or 0),
+        }
+
+    async def set_chat_recheck_settings(
+        self,
+        chat_id: int,
+        enabled: bool,
+        interval_sec: int | None,
+        window_hours: int | None,
+        max_users: int | None,
+    ):
+        assert self.conn
+        await self._ensure_chat_settings_row(chat_id)
+        await self.conn.execute(
+            "UPDATE chat_settings SET recheck_enabled=?, recheck_interval_sec=?, recheck_window_hours=?, recheck_max_users=? WHERE chat_id=?",
+            (
+                int(bool(enabled)),
+                interval_sec,
+                window_hours,
+                max_users,
+                chat_id,
+            ),
+        )
+        await self.conn.commit()
+
+    async def mark_chat_recheck_run(self, chat_id: int, run_ts: int | None = None):
+        assert self.conn
+        await self._ensure_chat_settings_row(chat_id)
+        ts = int(time.time()) if run_ts is None else int(run_ts)
+        await self.conn.execute(
+            "UPDATE chat_settings SET recheck_last_run_ts=? WHERE chat_id=?",
+            (ts, chat_id),
+        )
+        await self.conn.commit()
+
+    async def list_recheck_chats(self) -> list[dict]:
+        assert self.conn
+        cur = await self.conn.execute(
+            """
+            SELECT base.chat_id, s.recheck_enabled, s.recheck_interval_sec, s.recheck_window_hours,
+                   s.recheck_max_users, s.recheck_last_run_ts
+            FROM (
+              SELECT chat_id FROM seen_users
+              UNION
+              SELECT chat_id FROM chat_settings
+            ) base
+            LEFT JOIN chat_settings s ON s.chat_id=base.chat_id
+            WHERE base.chat_id < 0
+            ORDER BY base.chat_id
+            """
+        )
+        rows = await cur.fetchall()
+        return [
+            {
+                "chat_id": int(row[0]),
+                "enabled": True if row[1] is None else bool(row[1]),
+                "interval_sec": int(row[2]) if row[2] is not None else None,
+                "window_hours": int(row[3]) if row[3] is not None else None,
+                "max_users": int(row[4]) if row[4] is not None else None,
+                "last_run_ts": int(row[5] or 0),
+            }
+            for row in rows
+        ]
 
     async def is_whitelisted(self, chat_id: int, user_id: int) -> bool:
         assert self.conn
@@ -204,6 +309,27 @@ class DB:
             (min_ts,),
         )
         return await cur.fetchall()
+
+    async def list_seen_users_for_recheck(
+        self,
+        chat_id: int,
+        min_first_seen_ts: int,
+        limit: int,
+    ) -> list[tuple[int, int, int, int]]:
+        assert self.conn
+        sql = (
+            "SELECT chat_id, user_id, last_seen_ts, first_seen_ts FROM seen_users "
+            "WHERE chat_id=? AND first_seen_ts>=? ORDER BY last_seen_ts DESC"
+        )
+        params: tuple[int, ...] | tuple[int, int, int]
+        if limit and limit > 0:
+            sql += " LIMIT ?"
+            params = (chat_id, min_first_seen_ts, limit)
+        else:
+            params = (chat_id, min_first_seen_ts)
+        cur = await self.conn.execute(sql, params)
+        rows = await cur.fetchall()
+        return [(int(r[0]), int(r[1]), int(r[2]), int(r[3])) for r in rows]
 
     async def prune_seen_users(self, min_ts: int):
         assert self.conn

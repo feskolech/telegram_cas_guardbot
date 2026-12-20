@@ -16,6 +16,7 @@ What are CAS and lols.bot?
 - /silent (quickban only: ban + delete messages without sending a chat notification)
 - Refreshes CAS export every 30m (configurable)
 - Rechecks seen users every N (e.g. 15m)
+- Supports per-chat recheck overrides in the admin dashboard for aggressive channels
 - Deduplicates actions per user (no repeated notifications/bans)
 - Whitelist/unban:
   - /unban <userid> (adds to whitelist for this chat + tries to unban)
@@ -44,6 +45,8 @@ BotFather -> /setprivacy -> Disable
 
 Tuning:
 - `HTTP_TIMEOUT_SECONDS` controls HTTP timeouts for CAS, LOLS, and source downloads.
+- `RECHECK_WINDOW_HOURS` controls how long a user stays in the recheck watch window after first being seen in a chat.
+- `RECHECK_MAX_USERS` limits recheck batch size per chat (`0` means no limit).
 - `LOLS_CACHE_TTL` / `CAS_CACHE_TTL` control API cache TTLs.
 - `LOLS_COOLDOWN_SEC` / `CAS_COOLDOWN_SEC` enable simple circuit breakers for API errors/timeouts.
 
@@ -78,7 +81,13 @@ If you use the admin dashboard, set `image:` for both `bot` and `admin` to the s
 2) Start with profile:
    - `docker compose --profile admin up -d --build`
 3) Open: `http://<host>:9005/`
-   - Send header: `Authorization: Bearer <ADMIN_TOKEN>`
+    - Send header: `Authorization: Bearer <ADMIN_TOKEN>`
+
+The dashboard also lets you override recheck policy per chat:
+- enable or disable periodic rechecks;
+- set a custom interval for aggressive chats;
+- limit the watch window to recently first-seen users in that chat;
+- cap how many users are rechecked per cycle.
 
 Note: The admin service is intended to run behind a reverse proxy (HTTPS). This is required for Telegram login and secure cookies. If you do not use Telegram login, you can access it directly on `http://<host>:9005/` with token auth.
 
