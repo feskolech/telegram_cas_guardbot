@@ -7,6 +7,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PIP_NO_CACHE_DIR=1 \
     PIP_DISABLE_PIP_VERSION_CHECK=1
 
+# the base image ships an older pip with known advisories
+RUN pip install -U "pip>=26.2"
+
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
