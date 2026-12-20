@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf-token" content="{{CSRF}}">
+<title>CAS Guard · console</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/static/app.css?v={{ASSET_VERSION}}">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand"><i aria-hidden="true"></i>CAS&nbsp;GUARD <small>/ ops</small></div>
+  <span class="clock" id="clock">UTC --:--:--</span>
+  <span class="spacer"></span>
+  <div class="who">
+    <span class="av" aria-hidden="true">{{AVATAR}}</span>
+    <span class="name mono">{{USER}}</span>
+    <a class="btn" href="/logout">logout</a>
+  </div>
+</header>
+
+<div class="strip ok" id="strip" role="status">
+  <span class="pulse" aria-hidden="true"></span>
+  <span id="strip-text">loading…</span>
+</div>
+
+<main>
+  <section aria-labelledby="h-src">
+    <h2 class="sec-h" id="h-src">Source health <span class="r" id="poll">auto-refresh 30s</span></h2>
+    <div class="sources" id="sources"><div class="empty">loading…</div></div>
+  </section>
+
+  <section aria-labelledby="h-stats">
+    <h2 class="sec-h" id="h-stats">Global activity</h2>
+    <div class="stats">
+      <div class="panel">
+        <div class="toolbar">
+          <span class="mono muted" style="font-size:12px">window</span>
+          <div class="seg" role="group" aria-label="Time window" id="window-seg">
+            <button type="button" aria-pressed="true" data-w="24h">24h</button>
+            <button type="button" aria-pressed="false" data-w="7d">7d</button>
+            <button type="button" aria-pressed="false" data-w="30d">30d</button>
+          </div>
+        </div>
+        <div class="kpis">
+          <div class="kpi"><div class="l">actions</div><div class="v" id="k-total">–</div></div>
+          <div class="kpi"><div class="l">quickban</div><div class="v" id="k-qb">–</div></div>
+          <div class="kpi"><div class="l">notify</div><div class="v" id="k-nt">–</div></div>
+          <div class="kpi"><div class="l">unique users</div><div class="v" id="k-u">–</div></div>
+        </div>
+        <div class="sub">
+          <div>
+            <div class="mono dim" style="font-size:11px;letter-spacing:.08em">BY SOURCE</div>
+            <div id="by-source"></div>
+          </div>
+          <div>
+            <div class="mono dim" style="font-size:11px;letter-spacing:.08em">TIME TO ACTION</div>
+            <div class="lat">
+              <div><small>P50</small><span id="p50">–</span></div>
+              <div><small>P90</small><span id="p90">–</span></div>
+            </div>
+            <div class="muted" style="font-size:12px;margin-top:8px" id="lat-note">first seen → ban/notify</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div class="chart-h"><span>actions / day · 30d (UTC)</span><span class="lg"><span style="color:#aeb6c0">quickban</span><span style="color:#3a424d">notify</span></span></div>
+        <svg class="chart" id="chart" viewBox="0 0 600 220" role="img" aria-label="Actions per day over the last 30 days"></svg>
+      </div>
+    </div>
+  </section>
+
+  <section aria-labelledby="h-chats">
+    <h2 class="sec-h" id="h-chats">Chats <span class="r" id="chats-count"></span></h2>
+    <div class="chats">
+      <div class="tablewrap">
+        <table>
+          <thead><tr><th>chat</th><th class="hide-m">id</th><th>mode</th><th class="hide-m">silent</th><th class="hide-m">channels</th><th class="hide-m">recheck</th><th>24h</th></tr></thead>
+          <tbody id="chat-body"></tbody>
+        </table>
+      </div>
+      <aside class="edit" id="edit" aria-live="polite">
+        <p class="placeholder" id="edit-empty">Select a chat to edit its settings.</p>
+        <form id="edit-form" hidden>
+          <div>
+            <h3 id="e-title">—</h3>
+            <div class="id" id="e-id">—</div>
+            <div class="id" id="e-lastrun"></div>
+          </div>
+
+          <div class="mono dim" style="font-size:11px;letter-spacing:.1em">MODERATION</div>
+          <div class="field wide">
+            <label id="l-mode">Mode<small>ban or only report</small></label>
+            <div class="seg mode" role="group" aria-labelledby="l-mode" id="e-mode">
+              <button type="button" data-mode="quickban" aria-pressed="true">quickban</button>
+              <button type="button" data-mode="notify" aria-pressed="false">notify</button>
+            </div>
+          </div>
+          <div class="field">
+            <label id="l-silent">Silent<small>ban without a chat message</small></label>
+            <button type="button" class="switch" role="switch" id="e-silent" aria-labelledby="l-silent" aria-checked="false"></button>
+          </div>
+          <div class="field">
+            <label id="l-chan">Block foreign channels<small>posts sent on behalf of other channels</small></label>
+            <button type="button" class="switch" role="switch" id="e-chan" aria-labelledby="l-chan" aria-checked="false"></button>
+          </div>
+
+          <div class="mono dim" style="font-size:11px;letter-spacing:.1em">RECHECK POLICY</div>
+          <div class="field">
+            <label id="l-en">Enabled<small>re-query sources for recent joiners</small></label>
+            <button type="button" class="switch" role="switch" id="e-en" aria-labelledby="l-en" aria-checked="true"></button>
+          </div>
+          <div class="field"><label for="e-int">Interval<small>minutes between runs</small></label><input id="e-int" type="number" min="1" max="1440" inputmode="numeric"></div>
+          <div class="field"><label for="e-win">Watch window<small>hours after first seen</small></label><input id="e-win" type="number" min="1" inputmode="numeric"></div>
+          <div class="field"><label for="e-max">Max users / run<small>0 = all</small></label><input id="e-max" type="number" min="0" max="5000" inputmode="numeric"></div>
+          <p class="row-note">Empty fields use the server defaults shown as placeholders.</p>
+
+          <div class="save-row">
+            <button type="submit" class="btn primary" id="save">Save</button>
+            <span id="save-state" class="saved"></span>
+          </div>
+        </form>
+      </aside>
+    </div>
+  </section>
+
+  <section class="bottom">
+    <div>
+      <h2 class="sec-h">Recent actions <span class="r">last 15</span></h2>
+      <div class="panel tablewrap">
+        <table>
+          <thead><tr><th>time</th><th>chat</th><th>user id</th><th>action</th><th class="hide-m">source</th><th class="hide-m">reason</th></tr></thead>
+          <tbody id="act-body"></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <h2 class="sec-h">Recent errors <span class="r">24h</span></h2>
+      <div class="panel"><ul class="errs" id="errs"></ul></div>
+    </div>
+  </section>
+</main>
+<footer>CAS Guard · times in UTC</footer>
+
+<script src="/static/app.js?v={{ASSET_VERSION}}" defer></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CAS Guard · login</title>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap">
+<link rel="stylesheet" href="/static/app.css?v={{ASSET_VERSION}}">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><i aria-hidden="true"></i>CAS&nbsp;GUARD <small>/ ops</small></div>
+</header>
+<div class="login">
+  <div class="lbox">
+    <h2>CAS GUARD</h2>
+    <p>Operator console. Access is limited to accounts on the admin allowlist.</p>
+    {{ERROR}}
+    {{TOKEN_FORM}}
+    {{TELEGRAM_WIDGET}}
+    <div class="meta">session ttl {{TTL_H}}h · bot @{{BOT}}<br>no password is stored on this server</div>
+  </div>
+</div>
+</body>
+</html>

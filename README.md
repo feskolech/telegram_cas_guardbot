@@ -113,8 +113,11 @@ If you use the admin dashboard, set `image:` for both `bot` and `admin` to the s
 3. Open `http://127.0.0.1:9005/` (or your reverse proxy), or call the API with
    `Authorization: Bearer <ADMIN_TOKEN>`.
 
-The dashboard lets you override recheck policy per chat (enable/disable, custom
-interval, watch window, users per cycle) and shows the health of each source.
+The dashboard shows source health (with a 24h error strip per source), activity
+for 24h / 7d / 30d, actions per day, time to action, recent actions and errors.
+Selecting a chat opens its settings: mode (quickban / notify), silent, blocking of
+foreign channels, and the recheck policy (enable/disable, interval, watch window,
+users per cycle). Changes apply to the bot immediately. The page refreshes every 30s.
 
 Security notes:
 - Run it behind HTTPS (see `nginx-cas-admin.example.conf`); Telegram login and
