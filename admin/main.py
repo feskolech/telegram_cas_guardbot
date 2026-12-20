@@ -4,6 +4,7 @@ import hmac
 import os
 import sqlite3
 import time
+from collections import defaultdict, deque
 from datetime import datetime, timezone
 from urllib.parse import urlencode
 
@@ -11,7 +12,6 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 import uvicorn
 
-from .chat_layout_variants import render_chat_layout_variants_html
 from app.recheck import resolve_recheck_policy
 
 DB_PATH = os.getenv("DB_PATH", "/data/bot.sqlite3")
@@ -27,9 +27,37 @@ ADMIN_SESSION_TTL_SEC = int(os.getenv("ADMIN_SESSION_TTL_SEC", "43200"))
 ADMIN_PUBLIC_URL = os.getenv("ADMIN_PUBLIC_URL", "").strip().rstrip("/")
 ADMIN_TELEGRAM_AUTH_MAX_AGE_SEC = int(os.getenv("ADMIN_TELEGRAM_AUTH_MAX_AGE_SEC", "86400"))
 SEEN_TTL_DAYS = int(os.getenv("SEEN_TTL_DAYS", "7"))
-UPDATE_EXPORT_INTERVAL = os.getenv("UPDATE_EXPORT_INTERVAL", "30m")
 
-app = FastAPI()
+# no public API docs: the dashboard is internet-facing
+app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+
+# token login brute-force guard: max attempts per client IP per window
+LOGIN_MAX_FAILURES = 10
+LOGIN_WINDOW_SEC = 900
+_login_failures: dict[str, deque] = defaultdict(deque)
+
+
+def _client_ip(request: Request) -> str:
+    # nginx sets X-Real-IP; the app only listens on 127.0.0.1 behind it
+    return request.headers.get("X-Real-IP") or (request.client.host if request.client else "unknown")
+
+
+def _login_blocked(ip: str) -> bool:
+    now = time.monotonic()
+    q = _login_failures[ip]
+    while q and now - q[0] >= LOGIN_WINDOW_SEC:
+        q.popleft()
+    return len(q) >= LOGIN_MAX_FAILURES
+
+
+def _record_login_failure(ip: str):
+    _login_failures[ip].append(time.monotonic())
+
+
+def _token_matches(provided: str) -> bool:
+    if not ADMIN_TOKEN or not provided:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), ADMIN_TOKEN.encode("utf-8"))
 
 
 def _auth_modes() -> set[str]:
@@ -58,7 +86,7 @@ def _check_token_auth(request: Request) -> bool:
     if not auth.startswith("Bearer "):
         return False
     token = auth.removeprefix("Bearer ").strip()
-    return token == ADMIN_TOKEN
+    return _token_matches(token)
 
 
 def _check_session_auth(request: Request) -> bool:
@@ -129,15 +157,46 @@ RECHECK_INTERVAL_SEC = _parse_duration(os.getenv("RECHECK_INTERVAL", "15m")) or 
 RECHECK_WINDOW_HOURS = int(os.getenv("RECHECK_WINDOW_HOURS", str(SEEN_TTL_DAYS * 24)))
 RECHECK_MAX_USERS = int(os.getenv("RECHECK_MAX_USERS", "0"))
 
-def _get_source_updates(conn: sqlite3.Connection) -> dict:
+SOURCE_LABELS = {"lols": "lols.bot API", "cas": "CAS API"}
+
+
+def _get_source_health(conn: sqlite3.Connection) -> list[dict]:
     try:
         cur = conn.execute(
-            "SELECT name, last_ts, count FROM source_updates"
+            "SELECT name, status, last_ok_ts, last_attempt_ts, last_error, last_error_ts, down_since, alerted "
+            "FROM source_health ORDER BY name DESC"
         )
     except sqlite3.OperationalError:
-        return {}
-    rows = cur.fetchall()
-    return {r["name"]: {"last_ts": int(r["last_ts"]), "count": int(r["count"])} for r in rows}
+        return []
+    return [
+        {
+            "name": r["name"],
+            "label": SOURCE_LABELS.get(r["name"], r["name"]),
+            "status": r["status"],
+            "last_ok_ts": int(r["last_ok_ts"] or 0) or None,
+            "last_attempt_ts": int(r["last_attempt_ts"] or 0) or None,
+            "last_error": r["last_error"] or "",
+            "down_since": int(r["down_since"] or 0) or None,
+            "alerted": bool(r["alerted"]),
+        }
+        for r in cur.fetchall()
+    ]
+
+
+def _render_source_health(sources: list[dict]) -> str:
+    if not sources:
+        return "No data yet"
+    lines = []
+    for s in sources:
+        line = f"{_esc(s['label'])}: <b>{_esc(s['status'])}</b>"
+        if s["status"] == "ok":
+            line += f" · last answer {_esc(_fmt_ts(s['last_ok_ts']))}"
+        elif s["status"] == "down":
+            line += f" · since {_esc(_fmt_ts(s['down_since']))} · {_esc(s['last_error'][:120])}"
+        elif s["status"] == "disabled":
+            line += f" · {_esc(s['last_error'])}"
+        lines.append(line)
+    return "<br>".join(lines)
 
 def _fmt_ts(ts: int | None) -> str:
     if not ts:
@@ -498,30 +557,12 @@ def healthz():
     return "ok"
 
 
-@app.get("/__preview/chats-layouts", response_class=HTMLResponse)
-def preview_chat_layouts(request: Request):
-    _require_auth(request)
-    return HTMLResponse(render_chat_layout_variants_html())
-
 @app.get("/api/sources")
 def api_sources(request: Request):
     _require_auth(request)
-    export_interval = _parse_duration(UPDATE_EXPORT_INTERVAL) or 1800
     with _connect() as conn:
-        updates = _get_source_updates(conn)
-    def _pack(name: str, interval: int) -> dict:
-        row = updates.get(name)
-        last_ts = row["last_ts"] if row else None
-        count = row["count"] if row else None
-        next_ts = (last_ts + interval) if last_ts and interval else None
-        return {"last_ts": last_ts, "next_ts": next_ts, "count": count}
-    return {
-        "export": _pack("export", export_interval),
-        "lols": {"mode": "on-demand"},
-        "total": _pack("total", 0),
-        "server_ts": int(time.time()),
-        "export_interval_sec": export_interval,
-    }
+        sources = _get_source_health(conn)
+    return {"sources": sources, "server_ts": int(time.time())}
 
 
 @app.get("/api/actions")
@@ -855,7 +896,8 @@ def auth_telegram(request: Request):
     except ValueError:
         raise HTTPException(status_code=400, detail="Invalid id")
     allowed_ids = _parse_admin_ids(ADMIN_TELEGRAM_IDS)
-    if allowed_ids and user_id_int not in allowed_ids:
+    # fail closed: an unparsable allow-list must not let every Telegram user in
+    if user_id_int not in allowed_ids:
         raise HTTPException(status_code=403, detail="User not allowed")
     issued_ts = int(time.time())
     session_value = _sign_session(user_id_int, issued_ts)
@@ -878,9 +920,13 @@ async def auth_token(request: Request):
         raise HTTPException(status_code=404, detail="Admin disabled")
     if "token" not in _auth_modes():
         raise HTTPException(status_code=404, detail="Token login disabled")
+    ip = _client_ip(request)
+    if _login_blocked(ip):
+        raise HTTPException(status_code=429, detail="Too many failed attempts, try again later")
     form = await request.form()
     token = (form.get("token") or "").strip()
-    if not token or token != ADMIN_TOKEN:
+    if not _token_matches(token):
+        _record_login_failure(ip)
         return RedirectResponse(url="/login?error=invalid_token", status_code=302)
     if not ADMIN_SESSION_SECRET:
         raise HTTPException(status_code=503, detail="ADMIN_SESSION_SECRET not set")
@@ -932,7 +978,7 @@ def dashboard(request: Request):
 
         recent_actions = _recent_actions(conn, limit=25)
         recent_errors = _recent_errors(conn, limit=20)
-        source_updates = _get_source_updates(conn)
+        source_health = _get_source_health(conn)
 
         per_chat = []
         for chat in chats:
@@ -1264,12 +1310,7 @@ def dashboard(request: Request):
     <div class="card">
       <h3>Sources</h3>
       <div class="value" id="sources-meta">
-        Export: {_esc(_fmt_ts(source_updates.get("export", {}).get("last_ts")))}<br>
-        LOLS: on-demand API lookup<br>
-        Total export IDs: {_esc(source_updates.get("total", {}).get("count", "-"))}
-      </div>
-      <div class="muted" id="sources-next">
-        Next export: -
+        {_render_source_health(source_health)}
       </div>
     </div>
   </div>
@@ -1382,18 +1423,15 @@ def dashboard(request: Request):
         .then(r => r.ok ? r.json() : null)
         .then(data => {{
           if (!data) return;
-          const exportLast = fmtTs(data.export.last_ts);
-          const total = data.total.count ?? "-";
-          const exportNextTs = data.export.next_ts ?? (data.export.last_ts && data.export_interval_sec ? data.export.last_ts + data.export_interval_sec : null);
-          const exportNext = fmtTs(exportNextTs);
           const meta = document.getElementById("sources-meta");
-          const next = document.getElementById("sources-next");
-          if (meta) {{
-            meta.innerHTML = "Export: " + exportLast + "<br>LOLS: on-demand API lookup<br>Total export IDs: " + total;
-          }}
-          if (next) {{
-            next.innerHTML = "Next export: " + exportNext;
-          }}
+          if (!meta || !data.sources) return;
+          meta.innerHTML = data.sources.map(s => {{
+            let line = esc(s.label) + ": <b>" + esc(s.status) + "</b>";
+            if (s.status === "ok") line += " · last answer " + fmtTs(s.last_ok_ts);
+            else if (s.status === "down") line += " · since " + fmtTs(s.down_since) + " · " + esc((s.last_error || "").slice(0, 120));
+            else if (s.status === "disabled") line += " · " + esc(s.last_error || "");
+            return line;
+          }}).join("<br>") || "No data yet";
         }})
         .catch(() => {{}});
     }}
