@@ -214,3 +214,4 @@ main>*{min-width:0}
   .field.wide{grid-template-columns:1fr}
 }
 .bottom>div,.stats>.panel,.chats>*{min-width:0}
+.errs .rep{display:inline-block;margin-left:6px;padding:0 5px;border:1px solid var(--line2);border-radius:2px;font-size:11px;color:var(--tx);white-space:nowrap}

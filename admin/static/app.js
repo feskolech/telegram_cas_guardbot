@@ -289,10 +289,26 @@
       '</td><td class="src-tag hide-m">' + esc(a.source) + '</td><td class="muted hide-m">' + esc(a.reason) + "</td></tr>"
     ).join("") || '<tr><td colspan="6" class="empty">no actions yet</td></tr>';
   }
+  function groupErrors(items) {
+    // an outage logs the same error every minute: collapse consecutive repeats
+    const groups = [];
+    for (const e of items) {
+      const last = groups[groups.length - 1];
+      if (last && last.source === e.source && last.message === e.message) {
+        last.count += 1;
+        last.first_ts = e.ts;
+      } else {
+        groups.push({ source: e.source, message: e.message, last_ts: e.ts, first_ts: e.ts, count: 1 });
+      }
+    }
+    return groups;
+  }
   function renderErrors(items) {
-    $("#errs").innerHTML = items.map((e) =>
-      '<li><span class="num dim">' + hhmm(e.ts) + '</span><span class="s ' + esc(e.source) + '">' + esc(e.source) +
-      '</span><span class="m">' + esc(e.message) + "</span></li>"
+    $("#errs").innerHTML = groupErrors(items).slice(0, 10).map((g) =>
+      '<li><span class="num dim">' + hhmm(g.last_ts) + '</span><span class="s ' + esc(g.source) + '">' + esc(g.source) +
+      '</span><span class="m">' + esc(g.message) +
+      (g.count > 1 ? ' <span class="rep">×' + g.count + " since " + hhmm(g.first_ts) + "</span>" : "") +
+      "</span></li>"
     ).join("") || '<li class="empty">no errors in the last 24h</li>';
   }
 

@@ -40,7 +40,9 @@ administrators, including anonymous admins. In a private chat with the bot,
 `/check` is rate limited (`CHECK_RATE_LIMIT_PER_MIN`) and `/status` shows source
 health.
 
-![Admin dashboard](docs/cas.png)
+![Admin dashboard](docs/dashboard.png)
+
+<sub>Screenshots use demo data.</sub>
 
 ## Requirements (Telegram)
 Bot must be admin with:
@@ -118,6 +120,8 @@ for 24h / 7d / 30d, actions per day, time to action, recent actions and errors.
 Selecting a chat opens its settings: mode (quickban / notify), silent, blocking of
 foreign channels, and the recheck policy (enable/disable, interval, watch window,
 users per cycle). Changes apply to the bot immediately. The page refreshes every 30s.
+
+![Chat settings](docs/chat-settings.png)
 
 Security notes:
 - Run it behind HTTPS (see `nginx-cas-admin.example.conf`); Telegram login and

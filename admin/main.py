@@ -454,7 +454,7 @@ def api_actions(request: Request):
 def api_errors(request: Request):
     _require_auth(request)
     with _connect() as conn:
-        return {"items": data.recent_errors(conn, since_ts=int(time.time()) - 86400, limit=20)}
+        return {"items": data.recent_errors(conn, since_ts=int(time.time()) - 86400, limit=200)}
 
 
 @app.get("/api/chats")
