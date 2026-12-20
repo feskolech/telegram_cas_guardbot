@@ -11,6 +11,9 @@ from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 import uvicorn
 
+from .chat_layout_variants import render_chat_layout_variants_html
+from app.recheck import resolve_recheck_policy
+
 DB_PATH = os.getenv("DB_PATH", "/data/bot.sqlite3")
 ADMIN_ENABLED = os.getenv("ADMIN_ENABLED", "false").strip().lower() in {"1", "true", "yes"}
 ADMIN_TOKEN = os.getenv("ADMIN_TOKEN", "").strip()
@@ -23,6 +26,7 @@ ADMIN_SESSION_SECRET = os.getenv("ADMIN_SESSION_SECRET", "").strip() or ADMIN_TO
 ADMIN_SESSION_TTL_SEC = int(os.getenv("ADMIN_SESSION_TTL_SEC", "43200"))
 ADMIN_PUBLIC_URL = os.getenv("ADMIN_PUBLIC_URL", "").strip().rstrip("/")
 ADMIN_TELEGRAM_AUTH_MAX_AGE_SEC = int(os.getenv("ADMIN_TELEGRAM_AUTH_MAX_AGE_SEC", "86400"))
+SEEN_TTL_DAYS = int(os.getenv("SEEN_TTL_DAYS", "7"))
 UPDATE_EXPORT_INTERVAL = os.getenv("UPDATE_EXPORT_INTERVAL", "30m")
 
 app = FastAPI()
@@ -89,6 +93,41 @@ def _parse_duration(s: str) -> int:
     n = int(num)
     mult = {"s": 1, "m": 60, "h": 3600, "d": 86400}[unit]
     return n * mult
+
+
+def _csrf_token(request: Request) -> str:
+    session_value = request.cookies.get("admin_session", "")
+    if not session_value or not ADMIN_SESSION_SECRET:
+        return ""
+    return hmac.new(
+        ADMIN_SESSION_SECRET.encode("utf-8"),
+        session_value.encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
+
+
+def _require_write_auth(request: Request):
+    _require_auth(request)
+    if _check_session_auth(request):
+        expected = _csrf_token(request)
+        provided = request.headers.get("X-CSRF-Token", "")
+        if not expected or not provided or not hmac.compare_digest(expected, provided):
+            raise HTTPException(status_code=403, detail="Invalid CSRF token")
+
+
+def _format_interval_short(seconds: int) -> str:
+    if seconds <= 0:
+        return "off"
+    if seconds % 3600 == 0:
+        return f"{seconds // 3600}h"
+    if seconds % 60 == 0:
+        return f"{seconds // 60}m"
+    return f"{seconds}s"
+
+
+RECHECK_INTERVAL_SEC = _parse_duration(os.getenv("RECHECK_INTERVAL", "15m")) or 900
+RECHECK_WINDOW_HOURS = int(os.getenv("RECHECK_WINDOW_HOURS", str(SEEN_TTL_DAYS * 24)))
+RECHECK_MAX_USERS = int(os.getenv("RECHECK_MAX_USERS", "0"))
 
 def _get_source_updates(conn: sqlite3.Connection) -> dict:
     try:
@@ -210,25 +249,66 @@ def _recent_errors(conn: sqlite3.Connection, limit: int = 20) -> list[sqlite3.Ro
     return cur.fetchall()
 
 
-def _list_chats(conn: sqlite3.Connection) -> list[tuple[int, str | None]]:
+def _chat_recheck_settings(row: sqlite3.Row | None) -> dict:
+    if row is None:
+        return {
+            "enabled": True,
+            "interval_sec": None,
+            "window_hours": None,
+            "max_users": None,
+            "last_run_ts": 0,
+        }
+    return {
+        "enabled": True if row["recheck_enabled"] is None else bool(row["recheck_enabled"]),
+        "interval_sec": int(row["recheck_interval_sec"]) if row["recheck_interval_sec"] is not None else None,
+        "window_hours": int(row["recheck_window_hours"]) if row["recheck_window_hours"] is not None else None,
+        "max_users": int(row["recheck_max_users"]) if row["recheck_max_users"] is not None else None,
+        "last_run_ts": int(row["recheck_last_run_ts"] or 0),
+    }
+
+
+def _list_chats(conn: sqlite3.Connection) -> list[dict]:
     cur = conn.execute(
         """
-        SELECT a.chat_id AS chat_id, c.title AS title, s.mode AS mode, s.silent AS silent
-        FROM (SELECT DISTINCT chat_id FROM action_log) a
-        LEFT JOIN chat_info c ON a.chat_id=c.chat_id
-        LEFT JOIN chat_settings s ON a.chat_id=s.chat_id
-        ORDER BY a.chat_id
+        SELECT base.chat_id AS chat_id, c.title AS title, s.mode AS mode, s.silent AS silent,
+               s.recheck_enabled AS recheck_enabled,
+               s.recheck_interval_sec AS recheck_interval_sec,
+               s.recheck_window_hours AS recheck_window_hours,
+               s.recheck_max_users AS recheck_max_users,
+               s.recheck_last_run_ts AS recheck_last_run_ts
+        FROM (
+          SELECT chat_id FROM action_log
+          UNION
+          SELECT chat_id FROM seen_users
+          UNION
+          SELECT chat_id FROM chat_info
+          UNION
+          SELECT chat_id FROM chat_settings
+        ) base
+        LEFT JOIN chat_info c ON base.chat_id=c.chat_id
+        LEFT JOIN chat_settings s ON base.chat_id=s.chat_id
+        WHERE base.chat_id < 0
+        ORDER BY base.chat_id
         """
     )
     out = []
     for r in cur.fetchall():
+        recheck = _chat_recheck_settings(r)
+        effective = resolve_recheck_policy(
+            recheck,
+            default_interval_sec=RECHECK_INTERVAL_SEC,
+            default_window_hours=RECHECK_WINDOW_HOURS,
+            default_max_users=RECHECK_MAX_USERS,
+        )
         out.append(
-            (
-                int(r["chat_id"]),
-                r["title"],
-                r["mode"] if r["mode"] is not None else "quickban",
-                bool(r["silent"]) if r["silent"] is not None else False,
-            )
+            {
+                "chat_id": int(r["chat_id"]),
+                "title": r["title"] or "-",
+                "mode": r["mode"] if r["mode"] is not None else "quickban",
+                "silent": bool(r["silent"]) if r["silent"] is not None else False,
+                "recheck": recheck,
+                "effective_recheck": effective,
+            }
         )
     return out
 
@@ -250,9 +330,178 @@ def _source_class(source: str) -> str:
     return "muted"
 
 
+def _serialize_chat(chat: dict) -> dict:
+    return {
+        "chat_id": int(chat["chat_id"]),
+        "title": chat["title"],
+        "mode": chat["mode"],
+        "silent": bool(chat["silent"]),
+        "recheck": dict(chat["recheck"]),
+        "effective_recheck": dict(chat["effective_recheck"]),
+    }
+
+
+def _render_recheck_form(chat: dict) -> str:
+    chat_id = int(chat["chat_id"])
+    current = chat["recheck"]
+    effective = chat["effective_recheck"]
+    interval_minutes = "" if current["interval_sec"] is None else str(max(1, current["interval_sec"] // 60))
+    window_hours = "" if current["window_hours"] is None else str(current["window_hours"])
+    max_users = "" if current["max_users"] is None else str(current["max_users"])
+    defaults = (
+        f"Default: every {_format_interval_short(RECHECK_INTERVAL_SEC)} · "
+        f"watch {RECHECK_WINDOW_HOURS}h · max {RECHECK_MAX_USERS if RECHECK_MAX_USERS > 0 else 'all'}"
+    )
+    effective_line = (
+        f"Effective: {'on' if effective['enabled'] else 'off'} · every {_format_interval_short(effective['interval_sec'])} · "
+        f"watch {effective['window_hours']}h · max {effective['max_users'] if effective['max_users'] > 0 else 'all'} · "
+        f"last {_fmt_ts(effective['last_run_ts'])}"
+    )
+    return (
+        f"<form class='recheck-form' data-chat-id='{chat_id}'>"
+        f"<div class='recheck-topline'>"
+        f"<label class='switchline'><input type='checkbox' name='enabled' {'checked' if current['enabled'] else ''}><span>Recheck enabled</span></label>"
+        f"<button class='save-button' type='submit'>Save</button>"
+        f"</div>"
+        f"<div class='settings-grid'>"
+        f"<label class='field'><span>Every, min</span><input class='settings-input' type='number' min='1' name='interval_minutes' value='{_esc(interval_minutes)}' placeholder='{max(1, RECHECK_INTERVAL_SEC // 60)}'></label>"
+        f"<label class='field'><span>Watch, h</span><input class='settings-input' type='number' min='1' name='window_hours' value='{_esc(window_hours)}' placeholder='{RECHECK_WINDOW_HOURS}'></label>"
+        f"<label class='field'><span>Max / run</span><input class='settings-input' type='number' min='0' name='max_users' value='{_esc(max_users)}' placeholder='{RECHECK_MAX_USERS}'></label>"
+        f"</div>"
+        f"<div class='form-actions'><span class='save-status muted'></span></div>"
+        f"<div class='form-note muted small'>{_esc(defaults)}</div>"
+        f"<div class='recheck-summary muted small'>{_esc(effective_line)}</div>"
+        f"</form>"
+    )
+
+
+def _render_recheck_compact_form(chat: dict) -> str:
+    chat_id = int(chat["chat_id"])
+    current = chat["recheck"]
+    effective = chat["effective_recheck"]
+    interval_minutes = "" if current["interval_sec"] is None else str(max(1, current["interval_sec"] // 60))
+    window_hours = "" if current["window_hours"] is None else str(current["window_hours"])
+    max_users = "" if current["max_users"] is None else str(current["max_users"])
+    return (
+        f"<form class='compact-recheck-form' data-chat-id='{chat_id}'>"
+        f"<label class='compact-check'><input type='checkbox' name='enabled' {'checked' if current['enabled'] else ''}><span>on</span></label>"
+        f"<input class='compact-input' type='number' min='1' name='interval_minutes' value='{_esc(interval_minutes)}' placeholder='{max(1, RECHECK_INTERVAL_SEC // 60)}'>"
+        f"<input class='compact-input' type='number' min='1' name='window_hours' value='{_esc(window_hours)}' placeholder='{RECHECK_WINDOW_HOURS}'>"
+        f"<input class='compact-input' type='number' min='0' name='max_users' value='{_esc(max_users)}' placeholder='{RECHECK_MAX_USERS}'>"
+        f"<button class='compact-save' type='submit'>Save</button>"
+        f"<div class='compact-status muted'>{_esc(_format_interval_short(effective['interval_sec']))} · {effective['window_hours']}h · {effective['max_users'] if effective['max_users'] > 0 else 'all'} · last {_fmt_ts(effective['last_run_ts'])}</div>"
+        f"<div class='save-status muted'></div>"
+        f"</form>"
+    )
+
+
+def _render_chat_stats(chat: dict) -> str:
+    return (
+        "<div class='chat-stats-grid'>"
+        f"<div class='chat-stat'><div class='chat-stat-label'>24h</div><div class='chat-stat-value'>{_esc(_fmt_stats_line(chat['day']))}</div></div>"
+        f"<div class='chat-stat'><div class='chat-stat-label'>7d</div><div class='chat-stat-value'>{_esc(_fmt_stats_line(chat['week']))}</div></div>"
+        f"<div class='chat-stat'><div class='chat-stat-label'>30d</div><div class='chat-stat-value'>{_esc(_fmt_stats_line(chat['month']))}</div></div>"
+        "</div>"
+    )
+
+
+def _render_chat_card(chat: dict) -> str:
+    return (
+        "<article class='chat-card'>"
+        "<div class='chat-card-top'>"
+        "<div class='chat-card-head'>"
+        f"<div class='chat-title'>{_esc(chat['title'])}</div>"
+        f"<div class='chat-id'>Chat ID <span class='pill'>{chat['chat_id']}</span></div>"
+        "</div>"
+        "<div class='chat-badges'>"
+        f"<span class='mini-badge'>Mode: {_esc(chat['mode'])}</span>"
+        f"<span class='mini-badge'>Silent: {'on' if chat['silent'] else 'off'}</span>"
+        "</div>"
+        "</div>"
+        "<div class='chat-card-body'>"
+        "<div class='chat-policy'>"
+        "<div class='chat-block-title'>Recheck policy</div>"
+        f"{_render_recheck_form(chat)}"
+        "</div>"
+        "<div class='chat-stats'>"
+        "<div class='chat-block-title'>Activity snapshot</div>"
+        f"{_render_chat_stats(chat)}"
+        "</div>"
+        "</div>"
+        "</article>"
+    )
+
+
+def _render_chat_list(chats: list[dict]) -> str:
+    if not chats:
+        return "<div class='chat-empty muted'>No chats tracked yet. The bot will list chats here after it sees members or actions.</div>"
+    return ''.join(_render_chat_card(chat) for chat in chats)
+
+
+def _render_chat_compact_table(chats: list[dict]) -> str:
+    if not chats:
+        return "<div class='chat-empty muted'>No chats tracked yet. The bot will list chats here after it sees members or actions.</div>"
+    rows = []
+    for chat in chats:
+        rows.append(
+            "<tr>"
+            f"<td><div class='chat-row-title'>{_esc(chat['title'])}</div><div class='chat-row-sub'>{_esc(chat['chat_id'])}</div></td>"
+            f"<td>{_esc(chat['mode'])}</td>"
+            f"<td>{'on' if chat['silent'] else 'off'}</td>"
+            f"<td>{_render_recheck_compact_form(chat)}</td>"
+            f"<td class='chat-row-stats'>{_esc(_fmt_stats_line(chat['day']))}</td>"
+            f"<td class='chat-row-stats'>{_esc(_fmt_stats_line(chat['week']))}</td>"
+            f"<td class='chat-row-stats'>{_esc(_fmt_stats_line(chat['month']))}</td>"
+            "</tr>"
+        )
+    return (
+        "<div class='compact-table-wrap'><table class='compact-chat-table'><thead><tr>"
+        "<th>Chat</th><th>Mode</th><th>Silent</th><th>Recheck</th><th>24h</th><th>7d</th><th>30d</th>"
+        "</tr></thead><tbody>"
+        + "".join(rows)
+        + "</tbody></table></div>"
+    )
+
+
+def _render_master_detail_layout(chats: list[dict]) -> str:
+    if not chats:
+        return "<div class='chat-empty muted'>No chats tracked yet. The bot will list chats here after it sees members or actions.</div>"
+
+    items = []
+    cards = []
+    for idx, chat in enumerate(chats):
+        active = idx == 0
+        items.append(
+            f"<button class='master-chat-item{' active' if active else ''}' type='button' data-chat-target='chat-{chat['chat_id']}'>"
+            f"<span class='master-chat-title'>{_esc(chat['title'])}</span>"
+            f"<span class='master-chat-id'>{_esc(chat['chat_id'])}</span>"
+            f"<span class='master-chat-meta'>{_esc(chat['mode'])} · silent {'on' if chat['silent'] else 'off'}</span>"
+            "</button>"
+        )
+        cards.append(
+            f"<section class='master-detail-card{' active' if active else ''}' data-chat-panel='chat-{chat['chat_id']}'>"
+            f"<div class='master-detail-head'><div><h4>{_esc(chat['title'])}</h4><div class='master-detail-id'>Chat ID <span class='pill'>{chat['chat_id']}</span></div></div><div class='master-detail-badges'><span class='mini-badge'>Mode: {_esc(chat['mode'])}</span><span class='mini-badge'>Silent: {'on' if chat['silent'] else 'off'}</span></div></div>"
+            f"<div class='master-detail-body'><div class='master-detail-policy'><div class='chat-block-title'>Recheck policy</div>{_render_recheck_form(chat)}</div><div class='master-detail-stats'><div class='chat-block-title'>Activity snapshot</div>{_render_chat_stats(chat)}</div></div>"
+            "</section>"
+        )
+
+    return (
+        "<div class='master-detail-shell'>"
+        f"<div class='master-chat-list'>{''.join(items)}</div>"
+        f"<div class='master-detail-panels'>{''.join(cards)}</div>"
+        "</div>"
+    )
+
+
 @app.get("/healthz", response_class=PlainTextResponse)
 def healthz():
     return "ok"
+
+
+@app.get("/__preview/chats-layouts", response_class=HTMLResponse)
+def preview_chat_layouts(request: Request):
+    _require_auth(request)
+    return HTMLResponse(render_chat_layout_variants_html())
 
 @app.get("/api/sources")
 def api_sources(request: Request):
@@ -310,6 +559,91 @@ def api_stats(request: Request):
         "week": global_week,
         "month": global_month,
     }
+
+
+@app.get("/api/chats")
+def api_chats(request: Request):
+    _require_auth(request)
+    with _connect() as conn:
+        chats = _list_chats(conn)
+    return {
+        "defaults": {
+            "interval_sec": RECHECK_INTERVAL_SEC,
+            "window_hours": RECHECK_WINDOW_HOURS,
+            "max_users": RECHECK_MAX_USERS,
+        },
+        "items": [_serialize_chat(chat) for chat in chats],
+    }
+
+
+@app.post("/api/chats/{chat_id}/recheck")
+async def api_chat_recheck(chat_id: int, request: Request):
+    _require_write_auth(request)
+    if chat_id == 0:
+        raise HTTPException(status_code=400, detail="Invalid chat_id")
+    payload = await request.json()
+
+    enabled = payload.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise HTTPException(status_code=400, detail="enabled must be a boolean")
+    interval_sec = payload.get("interval_sec")
+    window_hours = payload.get("window_hours")
+    max_users = payload.get("max_users")
+
+    if interval_sec is not None:
+        if not isinstance(interval_sec, int) or isinstance(interval_sec, bool):
+            raise HTTPException(status_code=400, detail="Invalid interval_sec")
+        if interval_sec < 60 or interval_sec > 86400:
+            raise HTTPException(status_code=400, detail="interval_sec must be between 60 and 86400")
+
+    if window_hours is not None:
+        if not isinstance(window_hours, int) or isinstance(window_hours, bool):
+            raise HTTPException(status_code=400, detail="Invalid window_hours")
+        max_window_hours = max(1, SEEN_TTL_DAYS * 24)
+        if window_hours < 1 or window_hours > max_window_hours:
+            raise HTTPException(status_code=400, detail=f"window_hours must be between 1 and {max_window_hours}")
+
+    if max_users is not None:
+        if not isinstance(max_users, int) or isinstance(max_users, bool):
+            raise HTTPException(status_code=400, detail="Invalid max_users")
+        if max_users < 0 or max_users > 5000:
+            raise HTTPException(status_code=400, detail="max_users must be between 0 and 5000")
+
+    with _connect() as conn:
+        cur = conn.execute(
+            """
+            SELECT 1
+            FROM (
+              SELECT chat_id FROM action_log
+              UNION
+              SELECT chat_id FROM seen_users
+              UNION
+              SELECT chat_id FROM chat_info
+              UNION
+              SELECT chat_id FROM chat_settings
+            ) base
+            WHERE chat_id=? AND chat_id < 0
+            LIMIT 1
+            """,
+            (chat_id,),
+        )
+        if cur.fetchone() is None:
+            raise HTTPException(status_code=404, detail="Chat not found")
+        conn.execute(
+            "INSERT OR IGNORE INTO chat_settings(chat_id, mode, silent) VALUES(?, ?, ?)",
+            (chat_id, "quickban", 0),
+        )
+        conn.execute(
+            "UPDATE chat_settings SET recheck_enabled=?, recheck_interval_sec=?, recheck_window_hours=?, recheck_max_users=? WHERE chat_id=?",
+            (int(enabled), interval_sec, window_hours, max_users, chat_id),
+        )
+        conn.commit()
+        chats = _list_chats(conn)
+
+    chat = next((item for item in chats if item["chat_id"] == chat_id), None)
+    if chat is None:
+        raise HTTPException(status_code=404, detail="Chat not found")
+    return {"ok": True, "chat": _serialize_chat(chat)}
 
 
 def _parse_admin_ids(value: str) -> set[int]:
@@ -601,18 +935,17 @@ def dashboard(request: Request):
         source_updates = _get_source_updates(conn)
 
         per_chat = []
-        for chat_id, title, mode, silent in chats:
+        for chat in chats:
             per_chat.append(
                 {
-                    "chat_id": chat_id,
-                    "title": title or "-",
-                    "mode": mode,
-                    "silent": silent,
-                    "day": _stats_for_chat(conn, chat_id, day),
-                    "week": _stats_for_chat(conn, chat_id, week),
-                    "month": _stats_for_chat(conn, chat_id, month),
+                    **chat,
+                    "day": _stats_for_chat(conn, chat["chat_id"], day),
+                    "week": _stats_for_chat(conn, chat["chat_id"], week),
+                    "month": _stats_for_chat(conn, chat["chat_id"], month),
                 }
             )
+
+    csrf_token = _csrf_token(request)
 
     html = f"""
 <!DOCTYPE html>
@@ -757,6 +1090,74 @@ def dashboard(request: Request):
     .tag-cas {{ color: var(--accent-2); }}
     .tag-err {{ color: var(--danger); }}
     .muted {{ color: var(--muted); }}
+    .small {{ font-size: 12px; line-height: 1.4; }}
+    .chats-panel {{ display: grid; gap: 14px; }}
+    .chats-copy {{ display: flex; justify-content: space-between; gap: 16px; align-items: end; flex-wrap: wrap; margin-bottom: 4px; }}
+    .chats-copy p {{ margin: 4px 0 0; color: var(--muted); font-size: 13px; max-width: 760px; }}
+    .chat-list {{ display: grid; gap: 14px; }}
+    .chat-empty {{ border: 1px dashed var(--border); border-radius: 14px; padding: 18px; background: rgba(255,255,255,0.02); }}
+    .master-detail-shell {{ display: grid; grid-template-columns: 320px minmax(0, 1fr); gap: 14px; align-items: start; }}
+    .master-chat-list {{ display: grid; gap: 10px; }}
+    .master-chat-item {{ width: 100%; text-align: left; display: grid; gap: 6px; padding: 14px; border: 1px solid var(--border); border-radius: 16px; background: rgba(255,255,255,0.02); color: var(--text); font: inherit; cursor: pointer; }}
+    .master-chat-item.active {{ border-color: var(--accent); background: linear-gradient(135deg, rgba(54,194,180,0.12), rgba(255,255,255,0.02)); }}
+    .master-chat-title {{ font-weight: 700; line-height: 1.35; }}
+    .master-chat-id, .master-chat-meta {{ color: var(--muted); font-size: 12px; }}
+    .master-detail-panels {{ min-width: 0; }}
+    .master-detail-card {{ display: none; border: 1px solid var(--border); border-radius: 18px; padding: 18px; background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); }}
+    body.light .master-detail-card {{ background: linear-gradient(180deg, rgba(43,122,120,0.04), rgba(255,255,255,0.76)); }}
+    .master-detail-card.active {{ display: block; }}
+    .master-detail-head {{ display: flex; justify-content: space-between; gap: 16px; align-items: start; margin-bottom: 16px; }}
+    .master-detail-head h4 {{ margin: 0 0 8px; font-size: 22px; line-height: 1.25; }}
+    .master-detail-id {{ color: var(--muted); font-size: 12px; }}
+    .master-detail-badges {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .master-detail-body {{ display: grid; grid-template-columns: minmax(320px, 1.2fr) minmax(260px, 0.8fr); gap: 14px; }}
+    .master-detail-policy, .master-detail-stats {{ border: 1px solid var(--border); border-radius: 14px; padding: 14px; background: rgba(0,0,0,0.08); }}
+    body.light .master-detail-policy, body.light .master-detail-stats {{ background: rgba(255,255,255,0.64); }}
+    .compact-table-wrap {{ border: 1px solid var(--border); border-radius: 16px; overflow: auto; background: rgba(0,0,0,0.08); }}
+    body.light .compact-table-wrap {{ background: rgba(255,255,255,0.66); }}
+    .compact-chat-table {{ width: 100%; border-collapse: collapse; font-size: 13px; min-width: 1180px; }}
+    .compact-chat-table th, .compact-chat-table td {{ padding: 12px 10px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }}
+    .compact-chat-table th {{ color: var(--muted); text-transform: uppercase; font-size: 11px; letter-spacing: 0.08em; background: rgba(255,255,255,0.02); position: sticky; top: 0; }}
+    .chat-row-title {{ font-weight: 700; line-height: 1.3; margin-bottom: 4px; }}
+    .chat-row-sub {{ color: var(--muted); font-size: 12px; }}
+    .chat-row-stats {{ color: var(--muted); line-height: 1.5; min-width: 220px; }}
+    .compact-recheck-form {{ display: grid; grid-template-columns: auto 72px 72px 78px auto; gap: 8px; align-items: center; min-width: 440px; }}
+    .compact-check {{ display: inline-flex; align-items: center; gap: 6px; font-size: 12px; white-space: nowrap; }}
+    .compact-input {{ width: 100%; padding: 8px 10px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,0.02); color: var(--text); font: inherit; }}
+    body.light .compact-input {{ background: rgba(255,255,255,0.94); }}
+    .compact-save {{ padding: 8px 12px; border-radius: 10px; border: 1px solid var(--accent); background: linear-gradient(135deg, rgba(54,194,180,0.18), rgba(240,182,90,0.12)); color: var(--text); font: inherit; cursor: pointer; white-space: nowrap; }}
+    .compact-status {{ grid-column: 1 / -1; font-size: 12px; line-height: 1.4; }}
+    .compact-recheck-form .save-status {{ grid-column: 1 / -1; font-size: 12px; min-height: 16px; }}
+    .chat-card {{ border: 1px solid var(--border); border-radius: 16px; padding: 16px; background: linear-gradient(180deg, rgba(255,255,255,0.02), rgba(255,255,255,0.01)); }}
+    body.light .chat-card {{ background: linear-gradient(180deg, rgba(43,122,120,0.04), rgba(255,255,255,0.7)); }}
+    .chat-card-top {{ display: flex; justify-content: space-between; gap: 16px; align-items: start; margin-bottom: 14px; }}
+    .chat-card-head {{ display: grid; gap: 6px; }}
+    .chat-title {{ font-size: 18px; font-weight: 700; line-height: 1.25; }}
+    .chat-id {{ color: var(--muted); font-size: 12px; }}
+    .chat-badges {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+    .mini-badge {{ display: inline-flex; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 999px; border: 1px solid var(--border); background: rgba(255,255,255,0.03); color: var(--text); font-size: 12px; }}
+    body.light .mini-badge {{ background: rgba(43,122,120,0.06); }}
+    .chat-card-body {{ display: grid; grid-template-columns: minmax(320px, 1.2fr) minmax(260px, 0.8fr); gap: 14px; }}
+    .chat-policy, .chat-stats {{ border: 1px solid var(--border); border-radius: 14px; padding: 14px; background: rgba(0,0,0,0.08); }}
+    body.light .chat-policy, body.light .chat-stats {{ background: rgba(255,255,255,0.66); }}
+    .chat-block-title {{ font-size: 12px; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); margin-bottom: 10px; }}
+    .recheck-form {{ display: grid; gap: 10px; min-width: 0; }}
+    .recheck-topline {{ display: flex; justify-content: space-between; gap: 10px; align-items: center; flex-wrap: wrap; }}
+    .switchline {{ display: inline-flex; align-items: center; gap: 8px; font-size: 13px; }}
+    .settings-grid {{ display: grid; grid-template-columns: repeat(3, minmax(80px, 1fr)); gap: 10px; }}
+    .field {{ display: grid; gap: 6px; font-size: 12px; color: var(--muted); }}
+    .settings-input {{ width: 100%; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--border); background: rgba(255,255,255,0.02); color: var(--text); font: inherit; }}
+    body.light .settings-input {{ background: rgba(255,255,255,0.9); }}
+    .save-button {{ padding: 9px 14px; border-radius: 10px; border: 1px solid var(--accent); background: linear-gradient(135deg, rgba(54,194,180,0.18), rgba(240,182,90,0.12)); color: var(--text); font: inherit; cursor: pointer; }}
+    .save-button:hover {{ border-color: var(--accent-2); }}
+    .form-actions {{ display: flex; align-items: center; gap: 8px; min-height: 20px; }}
+    .save-status {{ min-height: 18px; }}
+    .form-note, .recheck-summary {{ padding-top: 2px; }}
+    .chat-stats-grid {{ display: grid; gap: 10px; }}
+    .chat-stat {{ border: 1px solid var(--border); border-radius: 12px; padding: 12px; background: rgba(255,255,255,0.02); }}
+    body.light .chat-stat {{ background: rgba(248,250,252,0.9); }}
+    .chat-stat-label {{ color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: 0.08em; margin-bottom: 6px; }}
+    .chat-stat-value {{ font-size: 13px; line-height: 1.45; word-break: break-word; }}
     @media (max-width: 820px) {{
       header {{
         flex-direction: column;
@@ -771,6 +1172,34 @@ def dashboard(request: Request):
       }}
       .card {{
         padding: 14px;
+      }}
+      .chat-card-body {{
+        grid-template-columns: 1fr;
+      }}
+      .master-detail-shell {{
+        grid-template-columns: 1fr;
+      }}
+      .master-detail-body {{
+        grid-template-columns: 1fr;
+      }}
+      .master-detail-head {{
+        flex-direction: column;
+      }}
+      .chat-card-top {{
+        flex-direction: column;
+      }}
+      .compact-recheck-form {{
+        grid-template-columns: 1fr 1fr;
+        min-width: 280px;
+      }}
+      .compact-save {{
+        grid-column: span 2;
+      }}
+      .compact-status, .compact-recheck-form .save-status {{
+        grid-column: 1 / -1;
+      }}
+      .settings-grid {{
+        grid-template-columns: 1fr;
       }}
       table {{
         display: block;
@@ -797,9 +1226,8 @@ def dashboard(request: Request):
       .pill {{
         font-size: 11px;
       }}
-      th, td {{
-        padding: 8px 6px;
-        font-size: 12px;
+      .chat-card {{
+        padding: 14px;
       }}
     }}
   </style>
@@ -808,7 +1236,7 @@ def dashboard(request: Request):
   <header>
     <div>
       <h1>CAS Guard Admin</h1>
-      <div class="sub">Read-only dashboard · data source: {_esc(DB_PATH)}</div>
+      <div class="sub">Dashboard + chat recheck controls · data source: {_esc(DB_PATH)}</div>
     </div>
     <div class="actions">
       <button type="button" id="theme-toggle">Theme</button>
@@ -847,32 +1275,16 @@ def dashboard(request: Request):
   </div>
 
   <div class="section card">
-    <h3>Chats</h3>
-    <table>
-      <thead>
-        <tr>
-          <th>Chat ID</th>
-          <th>Title</th>
-          <th>Mode</th>
-          <th>Silent</th>
-          <th>24h</th>
-          <th>7d</th>
-          <th>30d</th>
-        </tr>
-      </thead>
-      <tbody>
-        {''.join(
-            f"<tr><td><span class='pill'>{c['chat_id']}</span></td>"
-            f"<td class='muted'>{_esc(c['title'])}</td>"
-            f"<td>{_esc(c['mode'])}</td>"
-            f"<td>{'on' if c['silent'] else 'off'}</td>"
-            f"<td>{_fmt_stats_line(c['day'])}</td>"
-            f"<td>{_fmt_stats_line(c['week'])}</td>"
-            f"<td>{_fmt_stats_line(c['month'])}</td></tr>"
-            for c in per_chat
-        )}
-      </tbody>
-    </table>
+    <div class="chats-panel">
+      <div class="chats-copy">
+        <div>
+          <h3>Chats</h3>
+          <p>Master-detail layout: pick a chat on the left and adjust one focused policy panel on the right. The watch window is based on first seen in chat, so it also covers commenters who never formally joined.</p>
+        </div>
+        <div class="muted small">{len(per_chat)} chats tracked</div>
+      </div>
+      {_render_master_detail_layout(per_chat)}
+    </div>
   </div>
 
   <div class="section card">
@@ -945,10 +1357,25 @@ def dashboard(request: Request):
       }});
     }})();
 
+    const csrfToken = {csrf_token!r};
+
     function fmtTs(ts) {{
       if (!ts) return "-";
       const d = new Date(ts * 1000);
       return d.toISOString().replace("T", " ").slice(0, 19) + " UTC";
+    }}
+    function formatIntervalShort(seconds) {{
+      if (!seconds) return "off";
+      if (seconds % 3600 === 0) return (seconds / 3600) + "h";
+      if (seconds % 60 === 0) return (seconds / 60) + "m";
+      return seconds + "s";
+    }}
+    function effectiveRecheckSummary(recheck) {{
+      return "Effective: " + (recheck.enabled ? "on" : "off")
+        + " · every " + formatIntervalShort(recheck.interval_sec)
+        + " · watch " + recheck.window_hours + "h"
+        + " · max " + (recheck.max_users > 0 ? recheck.max_users : "all")
+        + " · last " + fmtTs(recheck.last_run_ts);
     }}
     function refreshSources() {{
       fetch("/api/sources", {{ credentials: "same-origin" }})
@@ -1006,6 +1433,66 @@ def dashboard(request: Request):
         }})
         .catch(() => {{}});
     }}
+    function bindRecheckForms() {{
+      document.querySelectorAll(".recheck-form").forEach(function (form) {{
+        if (form.dataset.bound === "1") return;
+        form.dataset.bound = "1";
+        form.addEventListener("submit", function (event) {{
+          event.preventDefault();
+          const chatId = form.dataset.chatId;
+          const status = form.querySelector(".save-status");
+          const summary = form.querySelector(".recheck-summary");
+          const intervalRaw = (form.elements.interval_minutes.value || "").trim();
+          const windowRaw = (form.elements.window_hours.value || "").trim();
+          const maxRaw = (form.elements.max_users.value || "").trim();
+          const payload = {{
+            enabled: !!form.elements.enabled.checked,
+            interval_sec: intervalRaw ? Number(intervalRaw) * 60 : null,
+            window_hours: windowRaw ? Number(windowRaw) : null,
+            max_users: maxRaw ? Number(maxRaw) : null,
+          }};
+          if (status) status.textContent = "Saving...";
+          fetch("/api/chats/" + chatId + "/recheck", {{
+            method: "POST",
+            credentials: "same-origin",
+            headers: {{
+              "Content-Type": "application/json",
+              "X-CSRF-Token": csrfToken,
+            }},
+            body: JSON.stringify(payload),
+          }})
+            .then(async function (response) {{
+              const data = await response.json().catch(function () {{ return {{}}; }});
+              if (!response.ok) throw new Error(data.detail || "Save failed");
+              if (status) status.textContent = "Saved";
+              if (summary && data.chat && data.chat.effective_recheck) {{
+                summary.textContent = effectiveRecheckSummary(data.chat.effective_recheck);
+              }}
+            }})
+            .catch(function (error) {{
+              if (status) status.textContent = error.message || "Save failed";
+            }});
+        }});
+      }});
+    }}
+    function bindMasterDetail() {{
+      const items = Array.from(document.querySelectorAll(".master-chat-item"));
+      const panels = Array.from(document.querySelectorAll(".master-detail-card"));
+      if (!items.length || !panels.length) return;
+      items.forEach(function (item) {{
+        if (item.dataset.bound === "1") return;
+        item.dataset.bound = "1";
+        item.addEventListener("click", function () {{
+          const target = item.dataset.chatTarget;
+          items.forEach(function (node) {{
+            node.classList.toggle("active", node === item);
+          }});
+          panels.forEach(function (panel) {{
+            panel.classList.toggle("active", panel.dataset.chatPanel === target);
+          }});
+        }});
+      }});
+    }}
     function fmtStats(s) {{
       return "total " + s.total + " | notify " + s.notify + " | quickban " + s.quickban
         + " | export " + s.export + " | lols " + s.lols + " | cas " + s.cas + " | unique " + s.unique;
@@ -1024,6 +1511,8 @@ def dashboard(request: Request):
     refreshSources();
     refreshStats();
     refreshActions();
+    bindRecheckForms();
+    bindMasterDetail();
     setInterval(function () {{
       refreshSources();
       refreshStats();

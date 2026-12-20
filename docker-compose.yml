@@ -14,7 +14,7 @@ services:
     volumes:
       - ./data:/data
     ports:
-      - "9005:9005"
+      - "127.0.0.1:9005:9005"
     restart: unless-stopped
     profiles:
       - admin

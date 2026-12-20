@@ -34,6 +34,8 @@ class Config:
     banned_log_path: str
 
     recheck_interval_sec: int
+    recheck_window_hours: int
+    recheck_max_users: int
     update_export_interval_sec: int
 
     message_cache_limit: int
@@ -46,16 +48,19 @@ class Config:
     cas_cooldown_sec: int
 
 def load_config() -> Config:
+    seen_ttl_days = int(os.getenv("SEEN_TTL_DAYS", "7"))
     return Config(
         bot_token=os.environ["BOT_TOKEN"],
         db_path=os.getenv("DB_PATH", "/data/bot.sqlite3"),
         banned_log_path=os.getenv("BANNED_LOG_PATH", "/data/banned.txt"),
 
         recheck_interval_sec=parse_duration(os.getenv("RECHECK_INTERVAL", "15m")),
+        recheck_window_hours=int(os.getenv("RECHECK_WINDOW_HOURS", str(seen_ttl_days * 24))),
+        recheck_max_users=int(os.getenv("RECHECK_MAX_USERS", "0")),
         update_export_interval_sec=parse_duration(os.getenv("UPDATE_EXPORT_INTERVAL", "30m")),
 
         message_cache_limit=int(os.getenv("MESSAGE_CACHE_LIMIT", "50")),
-        seen_ttl_days=int(os.getenv("SEEN_TTL_DAYS", "7")),
+        seen_ttl_days=seen_ttl_days,
 
         http_timeout_seconds=int(os.getenv("HTTP_TIMEOUT_SECONDS", "15")),
         lols_cache_ttl_sec=parse_duration(os.getenv("LOLS_CACHE_TTL", "1h")),
