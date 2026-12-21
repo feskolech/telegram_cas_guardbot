@@ -79,7 +79,7 @@ class CASClientTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(await client.is_banned(42))
         call = session.calls[0]
-        self.assertEqual(call["headers"], {"Authorization": "Bearer secret-key"})
+        self.assertEqual(call["headers"], {"Authorization": "Bearer secret-key", "Connection": "close"})
         self.assertEqual(call["params"], {"user_id": "42"})
         self.assertNotIn("secret-key", call["url"])
 
@@ -115,12 +115,12 @@ HTML_404 = FakeResponse(404, '<!DOCTYPE html>\n<html lang="en-US"><head><script>
 class CASRedirectTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         import app.cas
-        self._delay = app.cas.RETRY_DELAY_SEC
-        app.cas.RETRY_DELAY_SEC = 0
+        self._delay = app.cas.RETRY_DELAYS_SEC
+        app.cas.RETRY_DELAYS_SEC = (0, 0, 0)
 
     def tearDown(self):
         import app.cas
-        app.cas.RETRY_DELAY_SEC = self._delay
+        app.cas.RETRY_DELAYS_SEC = self._delay
 
     async def test_redirect_is_retried_once_and_succeeds(self):
         session = FakeSession(REDIRECT, FakeResponse(200, {"ok": True, "result": {"offenses": 2}}))
@@ -139,7 +139,7 @@ class CASRedirectTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CASUnavailable) as ctx:
             await client.is_banned(1)
         self.assertEqual(str(ctx.exception), "HTTP 302: redirect to combot.org")
-        self.assertEqual(len(session.calls), 2)
+        self.assertEqual(len(session.calls), 4)  # first try + 3 retries
         with self.assertRaises(CASCircuitOpen):
             await client.is_banned(1)
 

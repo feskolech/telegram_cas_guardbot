@@ -26,8 +26,8 @@ class _Transient(Exception):
 
 
 AUTH_COOLDOWN_SEC = 600
-TRANSIENT_RETRIES = 1
-RETRY_DELAY_SEC = 0.3
+# delays before each retry of a transient failure
+RETRY_DELAYS_SEC = (0.3, 1.0, 2.0)
 
 
 def _describe_body(body: str) -> str:
@@ -80,7 +80,10 @@ class CASClient:
         self._down_until_ts = now + (seconds or self.cooldown_seconds)
 
     async def _request(self, user_id: int) -> dict:
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+        # Since 2026-12 CAS's edge redirects ~30% of new connections to the
+        # combot.org website, and a keep-alive connection that got redirected
+        # keeps getting redirected. A fresh connection per call avoids getting stuck.
+        headers = {"Authorization": f"Bearer {self.api_key}", "Connection": "close"}
         try:
             async with self.session.get(
                 self.API_URL,
@@ -125,14 +128,13 @@ class CASClient:
         if now < self._down_until_ts:
             raise CASCircuitOpen(f"CAS cooldown until {self._down_until_ts}")
 
-        # CAS's edge sometimes answers a valid call with a redirect to the
-        # combot.org website (or a 5xx); an immediate second try usually works,
-        # so retry once before giving up and opening the circuit breaker.
+        # redirects, 5xx and network errors are retried a few times before
+        # giving up and opening the circuit breaker
         data: dict | None = None
         last_error: CASUnavailable | None = None
-        for attempt in range(1 + TRANSIENT_RETRIES):
+        for attempt in range(1 + len(RETRY_DELAYS_SEC)):
             if attempt:
-                await asyncio.sleep(RETRY_DELAY_SEC)
+                await asyncio.sleep(RETRY_DELAYS_SEC[attempt - 1])
             try:
                 data = await self._request(user_id)
                 last_error = None
