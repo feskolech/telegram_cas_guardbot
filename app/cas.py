@@ -2,6 +2,7 @@ import aiohttp
 import asyncio
 import json
 import time
+from urllib.parse import urlsplit
 
 
 class CASUnavailable(Exception):
@@ -20,7 +21,21 @@ class CASDisabled(Exception):
     """CAS API lookups are not configured (no CAS_API_KEY)."""
 
 
+class _Transient(Exception):
+    """A failure worth one immediate retry (redirect, 5xx, network)."""
+
+
 AUTH_COOLDOWN_SEC = 600
+TRANSIENT_RETRIES = 1
+RETRY_DELAY_SEC = 0.3
+
+
+def _describe_body(body: str) -> str:
+    """Short, log-friendly description of a non-JSON response body."""
+    text = (body or "").strip()
+    if text[:200].lower().lstrip().startswith(("<!doctype", "<html")):
+        return "HTML page"
+    return text[:200]
 
 
 class CASClient:
@@ -64,6 +79,44 @@ class CASClient:
     def _trip(self, now: int, seconds: int | None = None):
         self._down_until_ts = now + (seconds or self.cooldown_seconds)
 
+    async def _request(self, user_id: int) -> dict:
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        try:
+            async with self.session.get(
+                self.API_URL,
+                params={"user_id": str(user_id)},
+                headers=headers,
+                timeout=self.timeout,
+                # a redirect here means CAS's edge sent us to the website, not an answer
+                allow_redirects=False,
+            ) as resp:
+                status = resp.status
+                if status in (401, 403):
+                    raise CASAuthError(f"HTTP {status}: {_describe_body(await resp.text())}")
+                if 300 <= status < 400:
+                    location = resp.headers.get("Location", "")
+                    host = urlsplit(location).hostname or "unknown host"
+                    raise _Transient(f"HTTP {status}: redirect to {host}")
+                if status >= 500:
+                    raise _Transient(f"HTTP {status}: {_describe_body(await resp.text())}")
+                if status != 200:
+                    raise CASUnavailable(f"HTTP {status}: {_describe_body(await resp.text())}")
+                data = await resp.json(content_type=None)
+        except (CASUnavailable, _Transient):
+            raise
+        except json.JSONDecodeError as e:
+            raise _Transient(f"invalid JSON: {e}") from e
+        except (asyncio.TimeoutError, aiohttp.ClientError) as e:
+            raise _Transient(f"{type(e).__name__}: {e}") from e
+        except Exception as e:
+            raise CASUnavailable(f"{type(e).__name__}: {e}") from e
+
+        if not isinstance(data, dict):
+            raise CASUnavailable(f"Invalid CAS payload type: {type(data).__name__}")
+        if data.get("ok") is not True and data.get("error_code") in (401, 403):
+            raise CASAuthError(str(data.get("description") or "API key rejected")[:200])
+        return data
+
     async def is_banned(self, user_id: int) -> bool:
         if not self.enabled:
             raise CASDisabled("CAS_API_KEY is not set")
@@ -72,41 +125,30 @@ class CASClient:
         if now < self._down_until_ts:
             raise CASCircuitOpen(f"CAS cooldown until {self._down_until_ts}")
 
-        headers = {"Authorization": f"Bearer {self.api_key}"}
-        try:
-            async with self.session.get(
-                self.API_URL,
-                params={"user_id": str(user_id)},
-                headers=headers,
-                timeout=self.timeout,
-            ) as resp:
-                if resp.status in (401, 403):
-                    body = await resp.text()
-                    raise CASAuthError(f"HTTP {resp.status}: {body[:200]}")
-                if resp.status != 200:
-                    body = await resp.text()
-                    raise CASUnavailable(f"HTTP {resp.status}: {body[:200]}")
-                data = await resp.json(content_type=None)
-        except CASAuthError:
-            self._trip(now, max(self.cooldown_seconds, AUTH_COOLDOWN_SEC))
-            raise
-        except CASUnavailable:
-            self._trip(now)
-            raise
-        except (asyncio.TimeoutError, aiohttp.ClientError, json.JSONDecodeError) as e:
-            self._trip(now)
-            raise CASUnavailable(f"{type(e).__name__}: {e}") from e
-        except Exception as e:
-            self._trip(now)
-            raise CASUnavailable(f"{type(e).__name__}: {e}") from e
+        # CAS's edge sometimes answers a valid call with a redirect to the
+        # combot.org website (or a 5xx); an immediate second try usually works,
+        # so retry once before giving up and opening the circuit breaker.
+        data: dict | None = None
+        last_error: CASUnavailable | None = None
+        for attempt in range(1 + TRANSIENT_RETRIES):
+            if attempt:
+                await asyncio.sleep(RETRY_DELAY_SEC)
+            try:
+                data = await self._request(user_id)
+                last_error = None
+                break
+            except CASAuthError:
+                self._trip(now, max(self.cooldown_seconds, AUTH_COOLDOWN_SEC))
+                raise
+            except _Transient as e:
+                last_error = CASUnavailable(str(e))
+            except CASUnavailable as e:
+                last_error = e
+                break
 
-        if not isinstance(data, dict):
+        if last_error is not None:
             self._trip(now)
-            raise CASUnavailable(f"Invalid CAS payload type: {type(data).__name__}")
-
-        if data.get("ok") is not True and data.get("error_code") in (401, 403):
-            self._trip(now, max(self.cooldown_seconds, AUTH_COOLDOWN_SEC))
-            raise CASAuthError(str(data.get("description") or "API key rejected")[:200])
+            raise last_error
 
         # CAS: ok==true + result => record found (CAS banned)
         return bool(data.get("ok") is True and data.get("result"))
