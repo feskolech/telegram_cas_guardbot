@@ -7,7 +7,7 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import BanChatMember
 
 from app import handlers
-from app.cas import CASClient, CASAuthError, CASDisabled, CASCircuitOpen
+from app.cas import CASClient, CASAuthError, CASDisabled, CASCircuitOpen, CASUnavailable
 from app.db import DB, MODE_NOTIFY, MODE_QUICKBAN
 from app.handlers import (
     SlidingWindowLimiter,
@@ -20,9 +20,10 @@ from app.texts import msg_banned, msg_notify, msg_channel_banned
 
 
 class FakeResponse:
-    def __init__(self, status: int, payload):
+    def __init__(self, status: int, payload, headers=None):
         self.status = status
         self.payload = payload
+        self.headers = headers or {}
 
     async def __aenter__(self):
         return self
@@ -38,13 +39,15 @@ class FakeResponse:
 
 
 class FakeSession:
-    def __init__(self, response: FakeResponse):
-        self.response = response
+    """Returns the given responses in order; the last one repeats."""
+
+    def __init__(self, *responses: FakeResponse):
+        self.responses = list(responses)
         self.calls = []
 
-    def get(self, url, timeout=None, params=None, headers=None):
-        self.calls.append({"url": url, "params": params, "headers": headers})
-        return self.response
+    def get(self, url, timeout=None, params=None, headers=None, allow_redirects=True):
+        self.calls.append({"url": url, "params": params, "headers": headers, "allow_redirects": allow_redirects})
+        return self.responses[min(len(self.calls) - 1, len(self.responses) - 1)]
 
 
 class FakeClock:
@@ -103,6 +106,58 @@ class CASClientTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(CASCircuitOpen):
             await client.is_banned(1)
         self.assertEqual(len(session.calls), 1)
+
+
+REDIRECT = FakeResponse(302, "<html>302 Found</html>", {"Location": "https://combot.org/check?user_id=1"})
+HTML_404 = FakeResponse(404, '<!DOCTYPE html>\n<html lang="en-US"><head><script>x</script></head></html>')
+
+
+class CASRedirectTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import app.cas
+        self._delay = app.cas.RETRY_DELAY_SEC
+        app.cas.RETRY_DELAY_SEC = 0
+
+    def tearDown(self):
+        import app.cas
+        app.cas.RETRY_DELAY_SEC = self._delay
+
+    async def test_redirect_is_retried_once_and_succeeds(self):
+        session = FakeSession(REDIRECT, FakeResponse(200, {"ok": True, "result": {"offenses": 2}}))
+        client = CASClient(session, api_key="k")
+
+        self.assertTrue(await client.is_banned(1))
+        self.assertEqual(len(session.calls), 2)
+        self.assertTrue(all(c["allow_redirects"] is False for c in session.calls))
+        # a recovered retry must not open the circuit breaker
+        self.assertFalse(await CASClient(FakeSession(FakeResponse(200, {"ok": False})), api_key="k").is_banned(2))
+
+    async def test_repeated_redirect_gives_short_error_and_opens_breaker(self):
+        session = FakeSession(REDIRECT)
+        client = CASClient(session, api_key="k")
+
+        with self.assertRaises(CASUnavailable) as ctx:
+            await client.is_banned(1)
+        self.assertEqual(str(ctx.exception), "HTTP 302: redirect to combot.org")
+        self.assertEqual(len(session.calls), 2)
+        with self.assertRaises(CASCircuitOpen):
+            await client.is_banned(1)
+
+    async def test_html_error_body_is_not_logged(self):
+        session = FakeSession(HTML_404)
+        client = CASClient(session, api_key="k")
+
+        with self.assertRaises(CASUnavailable) as ctx:
+            await client.is_banned(1)
+        self.assertEqual(str(ctx.exception), "HTTP 404: HTML page")
+        self.assertEqual(len(session.calls), 1)  # 4xx is not retried
+
+    async def test_server_error_then_success(self):
+        session = FakeSession(FakeResponse(502, "<html>bad gateway</html>"), FakeResponse(200, {"ok": False}))
+        client = CASClient(session, api_key="k")
+
+        self.assertFalse(await client.is_banned(1))
+        self.assertEqual(len(session.calls), 2)
 
 
 class TextEscapingTests(unittest.TestCase):
